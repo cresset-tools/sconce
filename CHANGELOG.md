@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/cresset-tools/sconce/compare/sconce-v0.14.0...sconce-v0.14.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **sconce:** bump lettre, curve25519-dalek and serde_json for RustSec advisories ([14f8f27](https://github.com/cresset-tools/sconce/commit/14f8f2722f3788f12b784ebe049ad32200097dbf))
+
 ## [0.14.0](https://github.com/cresset-tools/sconce/compare/sconce-v0.13.0...sconce-v0.14.0) (2026-11-25)
 
 
