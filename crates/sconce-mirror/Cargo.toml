@@ -25,6 +25,8 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 # Fetching Composer-repo metadata + dist zips (composer-kind upstreams).
 ureq = { workspace = true }
+# Moving those blocking HTTP calls off the async worker threads.
+tokio = { workspace = true }
 # HTTP basic credentials for composer upstreams.
 # Filtering available-packages for whole-registry mirroring.
 regex = { workspace = true }
