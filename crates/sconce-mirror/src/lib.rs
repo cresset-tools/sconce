@@ -245,7 +245,8 @@ async fn mirror_git_clone(
     sub: &Subscription,
 ) -> Result<Report, Error> {
     let (credential, credential_type) = git_credential(up, key)?;
-    let checkout = TempCheckout::clone_repo(&up.base, credential.as_deref(), credential_type)?;
+    let checkout =
+        blocking(|| TempCheckout::clone_repo(&up.base, credential.as_deref(), credential_type))?;
     let report = mirror_checkout(
         up.repo_id,
         checkout.path(),
@@ -341,13 +342,50 @@ fn github_api_auth(url: &str, token: Option<&str>) -> Option<String> {
 /// A GET for `url`, carrying the upstream's credential when `url` is on the
 /// upstream's own origin, else the GitHub token when it is on the GitHub API.
 fn http_request(url: &str, auth: &RegistryAuth) -> ureq::Request {
-    let req = ureq::get(url);
+    let req = http_agent().get(url);
     if let Some((name, value)) = auth.header_for(url) {
         return req.set(name, &value);
     }
     match github_api_auth(url, github_token()) {
         Some(value) => req.set("Authorization", &value),
         None => req,
+    }
+}
+
+/// The agent every upstream request goes through. ureq's default agent has no
+/// timeouts, so an upstream that accepted a connection and then stopped
+/// answering held its request, and the mirror job, forever.
+fn http_agent() -> &'static ureq::Agent {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            // Per socket read/write, not for the whole body: a large dist
+            // that keeps streaming is fine.
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
+            .build()
+    })
+}
+
+/// Run blocking work (the ureq requests below) from async code without
+/// stalling the runtime. The mirror functions are async but make blocking
+/// HTTP calls; on a tokio worker thread such a call parks the whole thread,
+/// and with two of them on a 2-CPU host, two slow requests left the server
+/// answering nothing. Worse, a request to an upstream served by this same
+/// sconce (a repository on the same host) could wait on a worker it was
+/// itself occupying. `block_in_place` hands the thread's other tasks to a
+/// fresh worker first. On a current-thread runtime (tests, one-shot CLI
+/// commands) there is no other worker to hand them to, so the call just runs.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
     }
 }
 
@@ -576,7 +614,7 @@ async fn mirror_composer_registry(
     }
 
     let base = up.base.trim_end_matches('/');
-    let body = http_get_string(&format!("{base}/packages.json"), auth)?;
+    let body = blocking(|| http_get_string(&format!("{base}/packages.json"), auth))?;
     let root = RootManifest::parse(body.as_bytes()).map_err(|_| Error::BadMetadata {
         package: "packages.json".to_owned(),
     })?;
@@ -596,7 +634,7 @@ async fn mirror_composer_registry(
             covers: Coverage::All,
         }),
         // Packagist and Private Packagist list their packages at `list` instead.
-        None => list_package_names(base, &body, sub, &existing, auth)?,
+        None => blocking(|| list_package_names(base, &body, sub, &existing, auth))?,
     };
     // Exact names a listing doesn't speak for are requested as they are; one the
     // registry lacks fails on its own p2 request.
@@ -733,7 +771,9 @@ async fn mirror_one_composer_package_inner(
         .upstream_validator(up.id, &meta_url)
         .await
         .map_err(|e| Error::Catalog(Box::new(e)))?;
-    let Some((body, validator)) = http_get_if_changed(&meta_url, previous.as_ref(), auth)? else {
+    let Some((body, validator)) =
+        blocking(|| http_get_if_changed(&meta_url, previous.as_ref(), auth))?
+    else {
         return Ok(Report::default());
     };
     // Parse + apply composer/2.0 minified-expansion. Packagist and many mirrors
@@ -839,7 +879,7 @@ async fn mirror_one_composer_package_inner(
         // Download verbatim and verify the upstream's sha1 when it publishes one.
         // Without one, record the sha1 of the bytes we stored: that is what
         // Composer verifies against from here on.
-        let bytes = http_get_bytes(dist_url, auth)?;
+        let bytes = blocking(|| http_get_bytes(dist_url, auth))?;
         let actual_shasum = sha1_hex(&bytes);
         if shasum.is_some_and(|expected| expected != actual_shasum) {
             return Err(Error::ShasumMismatch {
@@ -1018,7 +1058,7 @@ pub async fn resolve_closure(
         // Probe each composer upstream by name; first hit resolves + classifies.
         let mut resolved = None;
         for (u, auth) in upstreams.iter().zip(&auths) {
-            if let Ok(Some(versions)) = fetch_p2(&u.base, &dep, auth) {
+            if let Ok(Some(versions)) = blocking(|| fetch_p2(&u.base, &dep, auth)) {
                 resolved = Some((u, versions));
                 break;
             }
@@ -1711,6 +1751,38 @@ mod tests {
     use super::*;
     use sconce_cas::FsBlobStore;
     use std::process::Command;
+
+    /// The bougierepo hang: a blocking call on the only free worker thread
+    /// waits for a task queued on that same worker. Without `block_in_place`
+    /// the task never runs and the wait times out.
+    #[test]
+    fn blocking_call_does_not_starve_tasks_on_its_worker() {
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let got = rt.block_on(async {
+            tokio::spawn(async {
+                let (tx, rx) = std::sync::mpsc::channel();
+                // Queued on this worker, behind the blocking call below.
+                tokio::spawn(async move { tx.send(()).unwrap() });
+                blocking(|| rx.recv_timeout(Duration::from_secs(5)))
+            })
+            .await
+            .unwrap()
+        });
+        assert!(got.is_ok(), "the queued task never ran: {got:?}");
+    }
+
+    #[test]
+    fn blocking_runs_inline_outside_a_multi_thread_runtime() {
+        assert_eq!(blocking(|| 7), 7);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(async { blocking(|| 8) }), 8);
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
